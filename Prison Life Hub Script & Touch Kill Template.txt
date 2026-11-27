@@ -1,0 +1,156 @@
+-- ==========================================
+-- Prison Life Hub Script (Clean Starter Template)
+-- ==========================================
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- Configuration
+local Config = {
+	TouchKillEnabled = false,
+	IgnoreSameTeam = false,
+	Cooldown = 0.25,
+}
+
+local DebounceMap = {}
+local CharacterConnections = {}
+
+-- Cleanup existing test UI
+local existingGui = PlayerGui:FindFirstChild("TouchKillTemplateGui")
+if existingGui then
+	existingGui:Destroy()
+end
+
+-- UI Setup
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "TouchKillTemplateGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = PlayerGui
+
+local ToggleButton = Instance.new("TextButton")
+ToggleButton.Size = UDim2.fromOffset(180, 42)
+ToggleButton.Position = UDim2.new(0.5, -90, 0.06, 0)
+ToggleButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+ToggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleButton.Font = Enum.Font.GothamBold
+ToggleButton.TextSize = 14
+ToggleButton.Text = "Touch Kill: OFF"
+ToggleButton.Parent = ScreenGui
+Instance.new("UICorner", ToggleButton).CornerRadius = UDim.new(0, 8)
+
+local StatusBanner = Instance.new("TextLabel")
+StatusBanner.Size = UDim2.fromOffset(290, 38)
+StatusBanner.Position = UDim2.new(0.5, -145, 0.14, 0)
+StatusBanner.BackgroundColor3 = Color3.fromRGB(25, 135, 84)
+StatusBanner.TextColor3 = Color3.fromRGB(255, 255, 255)
+StatusBanner.Font = Enum.Font.GothamBold
+StatusBanner.TextSize = 13
+StatusBanner.Text = ""
+StatusBanner.Visible = false
+StatusBanner.Parent = ScreenGui
+Instance.new("UICorner", StatusBanner).CornerRadius = UDim.new(0, 8)
+
+local bannerCounter = 0
+local function ShowStatus(message: string, bgColor: Color3)
+	bannerCounter += 1
+	local current = bannerCounter
+	StatusBanner.Text = message
+	StatusBanner.BackgroundColor3 = bgColor
+	StatusBanner.TextTransparency = 0
+	StatusBanner.BackgroundTransparency = 0
+	StatusBanner.Visible = true
+
+	task.delay(1.2, function()
+		if current == bannerCounter and StatusBanner and StatusBanner.Parent then
+			local tween = TweenService:Create(StatusBanner, TweenInfo.new(0.25), {
+				TextTransparency = 1,
+				BackgroundTransparency = 1,
+			})
+			tween:Play()
+			tween.Completed:Wait()
+			if current == bannerCounter then
+				StatusBanner.Visible = false
+			end
+		end
+	end)
+end
+
+ToggleButton.MouseButton1Click:Connect(function()
+	Config.TouchKillEnabled = not Config.TouchKillEnabled
+	if Config.TouchKillEnabled then
+		ToggleButton.Text = "Touch Kill: ON"
+		ToggleButton.BackgroundColor3 = Color3.fromRGB(25, 135, 84)
+		ShowStatus("Touch Kill Enabled", Color3.fromRGB(25, 135, 84))
+	else
+		ToggleButton.Text = "Touch Kill: OFF"
+		ToggleButton.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+		ShowStatus("Touch Kill Disabled", Color3.fromRGB(180, 50, 50))
+	end
+end)
+
+-- Target Validation
+local function IsValidTarget(targetPlayer: Player): boolean
+	if not targetPlayer or targetPlayer == LocalPlayer then
+		return false
+	end
+
+	if Config.IgnoreSameTeam and LocalPlayer.Team and targetPlayer.Team then
+		if LocalPlayer.Team == targetPlayer.Team then
+			return false
+		end
+	end
+
+	local character = targetPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	return humanoid ~= nil and humanoid.Health > 0
+end
+
+-- Hook server-validated damage logic here once confirmed from scanner
+local function TriggerServerDamage(targetPlayer: Player)
+	-- Add confirmed tool / RemoteEvent logic specific to your Prison Life version here
+end
+
+local function HandlePlayerTouch(targetPlayer: Player)
+	local now = os.clock()
+	local lastTouch = DebounceMap[targetPlayer]
+	if lastTouch and (now - lastTouch) < Config.Cooldown then
+		return
+	end
+	DebounceMap[targetPlayer] = now
+
+	ShowStatus("Touched: " .. targetPlayer.Name, Color3.fromRGB(25, 135, 84))
+	TriggerServerDamage(targetPlayer)
+end
+
+local function AttachTouchListeners(character: Model)
+	for _, conn in ipairs(CharacterConnections) do
+		conn:Disconnect()
+	end
+	table.clear(CharacterConnections)
+
+	for _, desc in ipairs(character:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			local conn = desc.Touched:Connect(function(hit: BasePart)
+				if not Config.TouchKillEnabled then
+					return
+				end
+				local hitModel = hit and hit:FindFirstAncestorOfClass("Model")
+				local targetPlayer = hitModel and Players:GetPlayerFromCharacter(hitModel)
+				if targetPlayer and IsValidTarget(targetPlayer) then
+					HandlePlayerTouch(targetPlayer)
+				end
+			end)
+			table.insert(CharacterConnections, conn)
+		end
+	end
+end
+
+if LocalPlayer.Character then
+	AttachTouchListeners(LocalPlayer.Character)
+end
+
+LocalPlayer.CharacterAdded:Connect(AttachTouchListeners)
