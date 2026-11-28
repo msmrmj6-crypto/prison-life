@@ -1,0 +1,839 @@
+-- Prison Life Hub | Rayfield UI (Stable, Auto-Dodge, Click TP & Player Teleport Edition)
+
+local Rayfield = nil
+local Sources = {
+    "https://sirius.menu/rayfield",
+    "https://raw.githubusercontent.com/shlexware/Rayfield/main/source"
+}
+
+for _, url in ipairs(Sources) do
+    local ok, lib = pcall(function()
+        return loadstring(game:HttpGet(url))()
+    end)
+    if ok and type(lib) == "table" and lib.CreateWindow then
+        Rayfield = lib
+        break
+    end
+end
+
+if not Rayfield then
+    warn("[Prison Life Hub] تعذر تحميل مكتبة Rayfield من الروابط المتاحة.")
+    return
+end
+
+-- Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+local Mouse = LocalPlayer:GetMouse()
+local MAX_STAT_VALUE = 1500
+
+-- Configuration State
+local State = {
+    WalkSpeed = 28,
+    SpeedEnabled = false,
+    JumpPower = 75,
+    JumpEnabled = false,
+    FlySpeed = 60,
+    FlyEnabled = false,
+    InfiniteJump = false,
+    HitboxEnabled = false,
+    HitboxSize = 8,
+    CameraLockEnabled = false,
+    CameraLockFOV = 150,
+    TargetInmates = true,
+    TargetGuards = true,
+    TargetCriminals = true,
+    SavedPosition = nil,
+
+    -- Auto-Dodge (Melee & Ranged + Multi-hit Burst Hold)
+    DodgeMelee = false,
+    DodgeRanged = false,
+    DodgeDistance = 18,
+    SingleHitReturnDelay = 0.65,
+    MultiHitHoldDuration = 2.0,
+    IsDodging = false,
+    DodgeOriginCFrame = nil,
+    DodgeReleaseTime = 0,
+    RecentHitTimestamps = {},
+    LastAttacker = nil,
+
+    -- Click TP & Player Teleport
+    ClickTPEnabled = false,
+    SelectedPlayerName = nil
+}
+
+-- Safe Helper Functions
+local function GetCharacter(plr)
+    plr = plr or LocalPlayer
+    return plr and plr.Character
+end
+
+local function GetHumanoid(plr)
+    local char = GetCharacter(plr)
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function GetRoot(plr)
+    local char = GetCharacter(plr)
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso") or char:FindFirstChild("UpperTorso")
+end
+
+local function IsSelectedTeam(plr)
+    if not plr or plr == LocalPlayer then return false end
+    local teamName = plr.Team and plr.Team.Name or ""
+    if teamName == "Inmates" and State.TargetInmates then return true end
+    if teamName == "Guards" and State.TargetGuards then return true end
+    if teamName == "Criminals" and State.TargetCriminals then return true end
+    return false
+end
+
+local function HasGunEquipped(plr)
+    local char = GetCharacter(plr)
+    if not char then return false end
+    for _, item in ipairs(char:GetChildren()) do
+        if item:IsA("Tool") then
+            local nameLower = string.lower(item.Name)
+            if string.find(nameLower, "gun") or string.find(nameLower, "rifle")
+                or string.find(nameLower, "pistol") or string.find(nameLower, "shotgun")
+                or string.find(nameLower, "ak") or string.find(nameLower, "m9")
+                or string.find(nameLower, "remington") or string.find(nameLower, "taser") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function FindClosestThreatPlayer(rangedOnly)
+    local myRoot = GetRoot(LocalPlayer)
+    if not myRoot then return nil, math.huge end
+
+    local bestPlr = nil
+    local bestDist = math.huge
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and IsSelectedTeam(plr) then
+            local otherRoot = GetRoot(plr)
+            local otherHum = GetHumanoid(plr)
+            if otherRoot and otherHum and otherHum.Health > 0 then
+                local dist = (otherRoot.Position - myRoot.Position).Magnitude
+                local hasGun = HasGunEquipped(plr)
+
+                if rangedOnly then
+                    -- يركز على من يحمل سلاحاً نارياً أو يصوب باتجاهك عن بعد
+                    local lookVec = otherRoot.CFrame.LookVector
+                    local toMe = (myRoot.Position - otherRoot.Position).Unit
+                    local aimingAtMe = lookVec:Dot(toMe) > 0.78
+                    if (hasGun or aimingAtMe) and dist < bestDist then
+                        bestDist = dist
+                        bestPlr = plr
+                    end
+                else
+                    if dist < bestDist then
+                        bestDist = dist
+                        bestPlr = plr
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPlr, bestDist
+end
+
+local function RecordHitAndScheduleDodge(isMeleeThreat, isRangedThreat)
+    local allowMelee = State.DodgeMelee and isMeleeThreat
+    local allowRanged = State.DodgeRanged and isRangedThreat
+    if not (allowMelee or allowRanged) then return end
+
+    local myRoot = GetRoot(LocalPlayer)
+    if not myRoot then return end
+
+    local now = os.clock()
+    table.insert(State.RecentHitTimestamps, now)
+
+    -- الاحتفاظ بالضربات خلال آخر 1.4 ثانية لحساب ما إذا كانت ضربة واحدة أو ضربتين/أكثر
+    local filtered = {}
+    for _, ts in ipairs(State.RecentHitTimestamps) do
+        if (now - ts) <= 1.4 then
+            table.insert(filtered, ts)
+        end
+    end
+    State.RecentHitTimestamps = filtered
+
+    local hitCount = #State.RecentHitTimestamps
+    local threatPlr, threatDist = FindClosestThreatPlayer(allowRanged and not allowMelee)
+    if threatPlr then
+        State.LastAttacker = threatPlr
+    end
+
+    if not State.IsDodging then
+        State.DodgeOriginCFrame = myRoot.CFrame
+        State.IsDodging = true
+    end
+
+    -- حساب سريع: ضربة واحدة ترجع بعد تأخير قصير، وضربتان أو أكثر تبقى مراوغة لمدة أطول (مثل ثانيتين) حتى تهدأ الضربات
+    local holdTime = (hitCount >= 2) and State.MultiHitHoldDuration or State.SingleHitReturnDelay
+    State.DodgeReleaseTime = math.max(State.DodgeReleaseTime, now + holdTime)
+
+    -- حساب اتجاه آمن بعيد عن أقرب مصدر تهديد
+    local awayDir = Vector3.new(1, 0, 0)
+    if threatPlr then
+        local tRoot = GetRoot(threatPlr)
+        if tRoot then
+            local flatDiff = Vector3.new(myRoot.Position.X - tRoot.Position.X, 0, myRoot.Position.Z - tRoot.Position.Z)
+            if flatDiff.Magnitude > 0.1 then
+                local unitAway = flatDiff.Unit
+                local sideVec = Vector3.new(-unitAway.Z, 0, unitAway.X)
+                -- مراوغة جانبية + للخلف لتفادي الهيت بوكس وخط الإطلاق
+                awayDir = (unitAway * 0.75 + sideVec * 0.65).Unit
+            end
+        end
+    else
+        local cam = Workspace.CurrentCamera
+        if cam then
+            local side = cam.CFrame.RightVector
+            awayDir = Vector3.new(side.X, 0, side.Z).Unit
+        end
+    end
+
+    local dodgePos = myRoot.Position + (awayDir * State.DodgeDistance) + Vector3.new(0, 1.5, 0)
+    myRoot.CFrame = CFrame.lookAt(dodgePos, dodgePos + awayDir)
+end
+
+-- Create Main Rayfield Window
+local Window = Rayfield:CreateWindow({
+    Name = "Prison Life Hub | mrmj",
+    LoadingTitle = "Prison Life Hub",
+    LoadingSubtitle = "Rayfield UI Edition",
+    ConfigurationSaving = {
+        Enabled = false
+    },
+    KeySystem = false
+})
+
+-- Tabs
+local MovementTab = Window:CreateTab("الحركة والطيران", 4483362458)
+local CombatDodgeTab = Window:CreateTab("المراوغة والتحديد", 4483362458)
+local TeleportTab = Window:CreateTab("الانتقال والأماكن", 4483362458)
+
+-- ==========================================
+-- Tab 1: Movement & Flight (Up to 1500)
+-- ==========================================
+MovementTab:CreateSection("التحكم في السرعة والقفز")
+
+MovementTab:CreateToggle({
+    Name = "تفعيل السرعة (WalkSpeed)",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.SpeedEnabled = Value
+        local hum = GetHumanoid(LocalPlayer)
+        if hum and not Value then
+            hum.WalkSpeed = 16
+        end
+    end
+})
+
+MovementTab:CreateSlider({
+    Name = "مقدار السرعة",
+    Range = {16, MAX_STAT_VALUE},
+    Increment = 1,
+    Suffix = " Speed",
+    CurrentValue = 28,
+    Callback = function(Value)
+        State.WalkSpeed = Value
+    end
+})
+
+MovementTab:CreateToggle({
+    Name = "تفعيل القفز العالي (JumpPower)",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.JumpEnabled = Value
+        local hum = GetHumanoid(LocalPlayer)
+        if hum and not Value then
+            hum.JumpPower = 50
+        end
+    end
+})
+
+MovementTab:CreateSlider({
+    Name = "قوة القفز",
+    Range = {50, MAX_STAT_VALUE},
+    Increment = 1,
+    Suffix = " Jump",
+    CurrentValue = 75,
+    Callback = function(Value)
+        State.JumpPower = Value
+    end
+})
+
+MovementTab:CreateToggle({
+    Name = "القفز اللانهائي (Infinite Jump)",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.InfiniteJump = Value
+    end
+})
+
+MovementTab:CreateSection("نظام الطيران (Fly)")
+
+local flyBodyVelocity = nil
+local flyBodyGyro = nil
+local flyConnection = nil
+
+local function StopFly()
+    if flyConnection then
+        flyConnection:Disconnect()
+        flyConnection = nil
+    end
+    if flyBodyVelocity then
+        flyBodyVelocity:Destroy()
+        flyBodyVelocity = nil
+    end
+    if flyBodyGyro then
+        flyBodyGyro:Destroy()
+        flyBodyGyro = nil
+    end
+    local hum = GetHumanoid(LocalPlayer)
+    if hum then
+        hum.PlatformStand = false
+    end
+end
+
+local function StartFly()
+    StopFly()
+    local root = GetRoot(LocalPlayer)
+    local hum = GetHumanoid(LocalPlayer)
+    if not root or not hum then return end
+
+    hum.PlatformStand = true
+
+    flyBodyVelocity = Instance.new("BodyVelocity")
+    flyBodyVelocity.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+    flyBodyVelocity.Velocity = Vector3.zero
+    flyBodyVelocity.Parent = root
+
+    flyBodyGyro = Instance.new("BodyGyro")
+    flyBodyGyro.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+    flyBodyGyro.P = 1e4
+    flyBodyGyro.CFrame = root.CFrame
+    flyBodyGyro.Parent = root
+
+    flyConnection = RunService.RenderStepped:Connect(function()
+        if not State.FlyEnabled then
+            StopFly()
+            return
+        end
+
+        local currentRoot = GetRoot(LocalPlayer)
+        local currentHum = GetHumanoid(LocalPlayer)
+        if not currentRoot or not currentHum then
+            StopFly()
+            return
+        end
+
+        local cam = Workspace.CurrentCamera
+        if not cam then return end
+
+        local moveDir = currentHum.MoveDirection
+        local vel = Vector3.zero
+
+        if moveDir.Magnitude > 0 then
+            local camLook = cam.CFrame.LookVector
+            local camRight = cam.CFrame.RightVector
+            local flatLook = Vector3.new(camLook.X, 0, camLook.Z)
+            local flatRight = Vector3.new(camRight.X, 0, camRight.Z)
+
+            if flatLook.Magnitude > 0 and flatRight.Magnitude > 0 then
+                flatLook = flatLook.Unit
+                flatRight = flatRight.Unit
+                local forwardAmount = moveDir:Dot(flatLook)
+                local rightAmount = moveDir:Dot(flatRight)
+                vel = (camLook * forwardAmount + camRight * rightAmount)
+                if vel.Magnitude > 0 then
+                    vel = vel.Unit * State.FlySpeed
+                end
+            end
+        end
+
+        if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+            vel = vel + Vector3.new(0, State.FlySpeed * 0.75, 0)
+        elseif UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+            vel = vel - Vector3.new(0, State.FlySpeed * 0.75, 0)
+        end
+
+        flyBodyVelocity.Velocity = vel
+        flyBodyGyro.CFrame = CFrame.lookAt(currentRoot.Position, currentRoot.Position + cam.CFrame.LookVector)
+    end)
+end
+
+MovementTab:CreateToggle({
+    Name = "تفعيل الطيران (Fly)",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.FlyEnabled = Value
+        if Value then
+            StartFly()
+        else
+            StopFly()
+        end
+    end
+})
+
+MovementTab:CreateSlider({
+    Name = "سرعة الطيران",
+    Range = {10, MAX_STAT_VALUE},
+    Increment = 1,
+    Suffix = " FlySpeed",
+    CurrentValue = 60,
+    Callback = function(Value)
+        State.FlySpeed = Value
+    end
+})
+
+-- ==========================================
+-- Tab 2: Smart Auto-Dodge, Teams, Camera & Hitbox
+-- ==========================================
+CombatDodgeTab:CreateSection("نظام المراوغة الذكي (قريب / بعيد / متعدد الضربات)")
+
+CombatDodgeTab:CreateToggle({
+    Name = "تفادي الضربات القريبة (Melee Dodge)",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.DodgeMelee = Value
+    end
+})
+
+CombatDodgeTab:CreateToggle({
+    Name = "تفادي الطلقات والضربات البعيدة (Ranged Dodge)",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.DodgeRanged = Value
+    end
+})
+
+CombatDodgeTab:CreateSlider({
+    Name = "مسافة المراوغة",
+    Range = {8, 40},
+    Increment = 1,
+    Suffix = " Studs",
+    CurrentValue = 18,
+    Callback = function(Value)
+        State.DodgeDistance = Value
+    end
+})
+
+CombatDodgeTab:CreateSlider({
+    Name = "مدة الثبات عند ضربتين أو أكثر",
+    Range = {1.0, 4.0},
+    Increment = 0.25,
+    Suffix = "s",
+    CurrentValue = 2.0,
+    Callback = function(Value)
+        State.MultiHitHoldDuration = Value
+    end
+})
+
+CombatDodgeTab:CreateButton({
+    Name = "الانتقال إلى أقرب شخص يطلق عليك / يهددك",
+    Callback = function()
+        local myRoot = GetRoot(LocalPlayer)
+        local targetPlr = FindClosestThreatPlayer(true) or FindClosestThreatPlayer(false) or State.LastAttacker
+        if myRoot and targetPlr then
+            local tRoot = GetRoot(targetPlr)
+            if tRoot then
+                myRoot.CFrame = tRoot.CFrame * CFrame.new(0, 0, -4)
+                Rayfield:Notify({
+                    Title = "تم الانتقال",
+                    Content = "انتقلت إلى: " .. targetPlr.Name,
+                    Duration = 2.5
+                })
+            end
+        else
+            Rayfield:Notify({
+                Title = "تنبيه",
+                Content = "لا يوجد مهاجم قريب متاح حالياً.",
+                Duration = 2.5
+            })
+        end
+    end
+})
+
+CombatDodgeTab:CreateSection("تحديد الفرق المستهدفة (واحد أو أكثر)")
+
+CombatDodgeTab:CreateToggle({
+    Name = "تحديد السجناء (Inmates)",
+    CurrentValue = true,
+    Callback = function(Value)
+        State.TargetInmates = Value
+    end
+})
+
+CombatDodgeTab:CreateToggle({
+    Name = "تحديد الشرطة (Guards)",
+    CurrentValue = true,
+    Callback = function(Value)
+        State.TargetGuards = Value
+    end
+})
+
+CombatDodgeTab:CreateToggle({
+    Name = "تحديد المجرمين (Criminals)",
+    CurrentValue = true,
+    Callback = function(Value)
+        State.TargetCriminals = Value
+    end
+})
+
+CombatDodgeTab:CreateSection("تتبع الكاميرا (Camera Lock)")
+
+CombatDodgeTab:CreateToggle({
+    Name = "تفعيل تتبع الكاميرا للفرق المحددة",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.CameraLockEnabled = Value
+    end
+})
+
+CombatDodgeTab:CreateSlider({
+    Name = "نطاق الرؤية (FOV)",
+    Range = {50, 600},
+    Increment = 5,
+    Suffix = " px",
+    CurrentValue = 150,
+    Callback = function(Value)
+        State.CameraLockFOV = Value
+    end
+})
+
+CombatDodgeTab:CreateSection("تعديل حجم النطاق (Hitbox)")
+
+CombatDodgeTab:CreateToggle({
+    Name = "تفعيل توسيع النطاق للفرق المحددة",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.HitboxEnabled = Value
+    end
+})
+
+CombatDodgeTab:CreateSlider({
+    Name = "حجم النطاق (Hitbox Size)",
+    Range = {2, 30},
+    Increment = 1,
+    Suffix = " Studs",
+    CurrentValue = 8,
+    Callback = function(Value)
+        State.HitboxSize = Value
+    end
+})
+
+-- ==========================================
+-- Tab 3: Click TP, Player TP, Save Position & Locations
+-- ==========================================
+TeleportTab:CreateSection("كليك تي بي (Click TP)")
+
+TeleportTab:CreateToggle({
+    Name = "تفعيل Click TP (اضغط/المس للانتقال)",
+    CurrentValue = false,
+    Callback = function(Value)
+        State.ClickTPEnabled = Value
+    end
+})
+
+TeleportTab:CreateSection("الانتقال إلى اللاعبين (Player Teleport)")
+
+local function GetPlayerNameList()
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            table.insert(list, plr.Name)
+        end
+    end
+    if #list == 0 then
+        table.insert(list, "لا يوجد لاعبون آخرون")
+    end
+    return list
+end
+
+local PlayerDropdown = TeleportTab:CreateDropdown({
+    Name = "اختر اللاعب",
+    Options = GetPlayerNameList(),
+    CurrentOption = {GetPlayerNameList()[1]},
+    MultipleOptions = false,
+    Callback = function(Option)
+        local chosen = typeof(Option) == "table" and Option[1] or Option
+        if chosen and chosen ~= "لا يوجد لاعبون آخرون" then
+            State.SelectedPlayerName = chosen
+        end
+    end
+})
+
+TeleportTab:CreateButton({
+    Name = "تحديث قائمة اللاعبين",
+    Callback = function()
+        local newList = GetPlayerNameList()
+        if PlayerDropdown and PlayerDropdown.Refresh then
+            PlayerDropdown:Refresh(newList, true)
+        end
+    end
+})
+
+TeleportTab:CreateButton({
+    Name = "الانتقال إلى اللاعب المحدد",
+    Callback = function()
+        local targetPlr = State.SelectedPlayerName and Players:FindFirstChild(State.SelectedPlayerName)
+        local myRoot = GetRoot(LocalPlayer)
+        local targetRoot = targetPlr and GetRoot(targetPlr)
+        if myRoot and targetRoot then
+            myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, -3.5)
+            Rayfield:Notify({
+                Title = "تم الانتقال",
+                Content = "تم الانتقال إلى " .. targetPlr.Name,
+                Duration = 2.5
+            })
+        else
+            Rayfield:Notify({
+                Title = "تنبيه",
+                Content = "تعذر العثور على اللاعب المحدد.",
+                Duration = 2.5
+            })
+        end
+    end
+})
+
+TeleportTab:CreateSection("حفظ الموقع والعودة إليه")
+
+TeleportTab:CreateButton({
+    Name = "حفظ المكان الحالي (Save Position)",
+    Callback = function()
+        local root = GetRoot(LocalPlayer)
+        if root then
+            State.SavedPosition = root.CFrame
+            Rayfield:Notify({
+                Title = "تم الحفظ",
+                Content = "تم حفظ إحداثيات موقعك الحالي بنجاح!",
+                Duration = 3
+            })
+        end
+    end
+})
+
+TeleportTab:CreateButton({
+    Name = "الانتقال للمكان المحفوظ (Load Position)",
+    Callback = function()
+        local root = GetRoot(LocalPlayer)
+        if root and State.SavedPosition then
+            root.CFrame = State.SavedPosition
+        else
+            Rayfield:Notify({
+                Title = "تنبيه",
+                Content = "لم تقم بحفظ أي موقع بعد!",
+                Duration = 3
+            })
+        end
+    end
+})
+
+TeleportTab:CreateSection("الانتقال للأسلحة والأماكن")
+
+local function TeleportTo(cf)
+    local root = GetRoot(LocalPlayer)
+    if root then
+        root.CFrame = cf
+    end
+end
+
+TeleportTab:CreateButton({
+    Name = "غرفة الأسلحة (Armory)",
+    Callback = function()
+        TeleportTo(CFrame.new(835, 99, 2265))
+    end
+})
+
+TeleportTab:CreateButton({
+    Name = "الساحة (Prison Yard)",
+    Callback = function()
+        TeleportTo(CFrame.new(785, 98, 2460))
+    end
+})
+
+TeleportTab:CreateButton({
+    Name = "مقر المجرمين (Criminal Base)",
+    Callback = function()
+        TeleportTo(CFrame.new(-920, 95, 2135))
+    end
+})
+
+TeleportTab:CreateButton({
+    Name = "الكافيتيريا (Cafeteria)",
+    Callback = function()
+        TeleportTo(CFrame.new(915, 99, 2295))
+    end
+})
+
+-- ==========================================
+-- Events & Background Loops (Protected with pcall)
+-- ==========================================
+UserInputService.JumpRequest:Connect(function()
+    if State.InfiniteJump then
+        local hum = GetHumanoid(LocalPlayer)
+        if hum then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end
+end)
+
+Mouse.Button1Down:Connect(function()
+    if not State.ClickTPEnabled then return end
+    local myRoot = GetRoot(LocalPlayer)
+    if myRoot and Mouse and Mouse.Hit then
+        local targetPos = Mouse.Hit.Position + Vector3.new(0, 3, 0)
+        myRoot.CFrame = CFrame.new(targetPos)
+    end
+end)
+
+local lastHealth = nil
+local function HookCharacterHealth(char)
+    local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+    if not hum then return end
+    lastHealth = hum.Health
+
+    hum.HealthChanged:Connect(function(newHealth)
+        pcall(function()
+            if lastHealth and newHealth < lastHealth then
+                local _, closestDist = FindClosestThreatPlayer(false)
+                local isMelee = closestDist <= 14
+                local isRanged = closestDist > 14
+                RecordHitAndScheduleDodge(isMelee, isRanged)
+            end
+            lastHealth = newHealth
+        end)
+    end)
+end
+
+if LocalPlayer.Character then
+    HookCharacterHealth(LocalPlayer.Character)
+end
+
+local function GetClosestTargetHead()
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil end
+
+    local closestHead = nil
+    local shortestDist = State.CameraLockFOV
+    local screenCenter = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if IsSelectedTeam(plr) then
+            local char = GetCharacter(plr)
+            local head = char and char:FindFirstChild("Head")
+            local hum = GetHumanoid(plr)
+            if head and hum and hum.Health > 0 then
+                local screenPos, onScreen = cam:WorldToViewportPoint(head.Position)
+                if onScreen then
+                    local dist = (Vector2.new(screenPos.X, screenPos.Y) - screenCenter).Magnitude
+                    if dist < shortestDist then
+                        shortestDist = dist
+                        closestHead = head
+                    end
+                end
+            end
+        end
+    end
+    return closestHead
+end
+
+RunService.RenderStepped:Connect(function()
+    pcall(function()
+        if State.CameraLockEnabled then
+            local cam = Workspace.CurrentCamera
+            local targetHead = GetClosestTargetHead()
+            if cam and targetHead then
+                cam.CFrame = CFrame.new(cam.CFrame.Position, targetHead.Position)
+            end
+        end
+    end)
+end)
+
+RunService.Heartbeat:Connect(function()
+    pcall(function()
+        local now = os.clock()
+        local myRoot = GetRoot(LocalPlayer)
+
+        -- مراقبة اقتراب الخصوم المسلحين/المصوبين لتفادي الطلقات البعيدة بسرعة
+        if State.DodgeRanged and myRoot and not State.IsDodging then
+            local threatPlr, dist = FindClosestThreatPlayer(true)
+            if threatPlr and dist <= 130 then
+                local tRoot = GetRoot(threatPlr)
+                if tRoot then
+                    local lookVec = tRoot.CFrame.LookVector
+                    local toMe = (myRoot.Position - tRoot.Position).Unit
+                    if lookVec:Dot(toMe) > 0.96 then
+                        RecordHitAndScheduleDodge(false, true)
+                    end
+                end
+            end
+        end
+
+        -- إرجاع اللاعب لموقعه الأصلي بعد انتهاء مدة المراوغة أو انتهاء سلسلة الضربات
+        if State.IsDodging and now >= State.DodgeReleaseTime then
+            State.IsDodging = false
+            State.RecentHitTimestamps = {}
+            if myRoot and State.DodgeOriginCFrame then
+                myRoot.CFrame = State.DodgeOriginCFrame
+            end
+            State.DodgeOriginCFrame = nil
+        end
+
+        local hum = GetHumanoid(LocalPlayer)
+        if hum then
+            if State.SpeedEnabled then
+                hum.WalkSpeed = math.clamp(State.WalkSpeed, 0, MAX_STAT_VALUE)
+            end
+            if State.JumpEnabled then
+                hum.UseJumpPower = true
+                hum.JumpPower = math.clamp(State.JumpPower, 0, MAX_STAT_VALUE)
+            end
+        end
+
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer then
+                local targetRoot = GetRoot(plr)
+                local targetHum = GetHumanoid(plr)
+                if targetRoot and targetHum and targetHum.Health > 0 then
+                    if State.HitboxEnabled and IsSelectedTeam(plr) then
+                        targetRoot.Size = Vector3.new(State.HitboxSize, State.HitboxSize, State.HitboxSize)
+                        targetRoot.Transparency = 0.7
+                        targetRoot.CanCollide = false
+                    else
+                        targetRoot.Size = Vector3.new(2, 2, 1)
+                        targetRoot.Transparency = 1
+                    end
+                end
+            end
+        end
+    end)
+end)
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    State.IsDodging = false
+    State.RecentHitTimestamps = {}
+    HookCharacterHealth(char)
+    task.wait(0.4)
+    if State.FlyEnabled then
+        StartFly()
+    end
+end)
+
+Rayfield:Notify({
+    Title = "تم التحميل بنجاح",
+    Content = "واجهة Rayfield جاهزة مع المراوغة والانتقال!",
+    Duration = 4
+})
